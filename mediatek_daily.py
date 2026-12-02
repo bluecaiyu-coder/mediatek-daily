@@ -688,7 +688,7 @@ def render_news_html(now):
         body.append(f'<div class="card"><h2>{_e(lab)}　<span class="sub">{len(its)} 則報導 → {len(cl)} 個事件</span></h2>'
                     + (f'<ul style="padding-left:18px;line-height:1.8">{"".join(lis)}</ul>' if lis else '<div class="sub">無資料</div>') + "</div>")
     return (f'<!doctype html><html lang="zh-Hant"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
-            f'<title>新聞總覽</title><style>{CSS}</style></head><body><div class="wrap"><div class="top"><div><h1>新聞總覽（依議題歸併）</h1>'
+            f'<title>新聞總覽</title>{FONTS}<style>{CSS}</style></head><body><div class="wrap"><div class="top"><div><h1>新聞總覽（依議題歸併）</h1>'
             f'<div class="sub">更新 {_e(now)}（台北）｜ <a href="index.html">排程版</a> · <a href="live.html">即時版</a> · <a href="news.html">新聞總覽</a></div></div></div>'
             f'<div class="warn">相似標題以字元相似度歸為同一事件，不是語意判斷，可能漏併或誤併。範圍：每個議題 Google News 近 2 日'
             f'（Google／TPU 類近 7 日），單一關鍵字最多回傳約 100 則，超出者不會列出。</div>{"".join(body)}</div></body></html>')
@@ -765,6 +765,84 @@ def mtk_news_lines():
     if not n["clusters"]:
         L_.append("- 目前沒有相符的報導")
     return L_ + [f"- 註：{_MTK_NOTE}"]
+
+
+def hit_numbers(path="data/predictions.csv"):
+    if not os.path.exists(path):
+        return 0, 0, float("nan"), float("nan")
+    df = pd.read_csv(path, dtype=object).dropna(subset=["actual"])
+    k = m = 0
+    for _, r in df.iterrows():
+        _, gap = lean_label(np.array([float(r["p_down"]), float(r["p_flat"]), float(r["p_up"])]))
+        if abs(gap) >= .08 and r["actual"] != "flat":
+            m += 1
+            k += int((gap > 0) == (r["actual"] == "up"))
+    lo, hi = wilson(k, m)
+    return k, m, lo, hi
+
+
+def build_advice(p, composite, bt, F):
+    """依規則整理『買進／賣出情境說明』。這是資訊整理，不是投資建議。"""
+    lab, net = lean_label(p)
+    side = 1 if net >= .08 else -1 if net <= -.08 else 0
+    reasons, extreme, c_ = [], False, CTX.get("c")
+    reasons.append(f"模型機率：上漲 {p[2]*100:.0f}%／盤整 {p[1]*100:.0f}%／下跌 {p[0]*100:.0f}%，上漲減下跌為 {net*100:+.0f} 個百分點，判斷為「{lab}」。")
+    if MODEL_DRIVERS.get("up") is not None:
+        up_ = "、".join(f"{n}（{v:+.2f}）" for n, v in MODEL_DRIVERS["up"][:3])
+        dn_ = "、".join(f"{n}（{v:+.2f}）" for n, v in MODEL_DRIVERS["down"][:3])
+        reasons.append(f"模型的主要依據：推高上漲機率的是 {up_}；壓低的是 {dn_}。數值是對 ln(上漲/下跌) 的貢獻，絕對值越大影響越大。")
+    if c_ is not None and len(c_) > 30:
+        r_ = c_.pct_change().dropna()
+        r1, r5 = float(r_.iloc[-1]), float(c_.iloc[-1] / c_.iloc[-6] - 1)
+        w_ = c_.tail(20)
+        pos = float((c_.iloc[-1] - w_.min()) / ((w_.max() - w_.min()) or 1))
+        v20, v250 = float(r_.tail(20).std()), float(r_.tail(250).std())
+        extreme = abs(r1) >= .06 or abs(r5) >= .12 or (v250 > 0 and v20 >= 1.8 * v250)
+        reasons.append(f"價格面：收盤 {c_.iloc[-1]:.1f}，單日 {r1*100:+.2f}%、近 5 日 {r5*100:+.1f}%，位於近 20 日高低區間的 {pos*100:.0f}% 處；近 20 日日波動 {v20*100:.1f}%，約為近一年平均的 {v20/v250:.1f} 倍" + ("，屬於波動異常放大的行情。" if extreme else "。"))
+    chip_ = [f"{x[2]}：{x[3]}" for x in F if x[2].startswith(("外資近5日", "三大法人合計")) and x[3] != "n/a"]
+    if chip_:
+        reasons.append("籌碼面：" + "；".join(chip_) + "。")
+    reasons.append(f"規則化因子加權均分為 {composite:+.1f}（−10 偏空到 +10 偏多），是依我訂的簡易規則計算，用來對照模型，不是模型輸出。")
+    k, m, lo, hi = hit_numbers()
+    rel = []
+    if bt:
+        rel.append(f"回測方向命中 {bt['dir_acc']*100:.0f}%（永遠猜漲 {bt['always_up']*100:.0f}%）")
+    if m:
+        rel.append(f"實盤有明確方向的判斷 {k}/{m} 次命中（{k/m:.0%}，95% 區間 {lo:.0%}–{hi:.0%}）")
+    level = "低" if (m < 30 or not lo > .5 or extreme) else "中"
+    reasons.append("可靠度：" + "；".join(rel) + f"。實盤區間尚未明確高於 50%，所以判斷的可信度為「{level}」" + ("，且目前行情波動異常，可信度再打折。" if extreme else "。"))
+    reasons.append("模型看不到的事：新聞、法說會與財測、客戶訂單、出口管制都不在模型內；台股單日漲跌幅限制 ±10%，鎖漲停或跌停時量價資訊會失真。")
+    stance = ("訊號偏向「買進」方，但強度與可靠度有限" if side > 0 else "訊號偏向「賣出」方，但強度與可靠度有限" if side < 0
+              else "訊號不明，偏向「觀望」")
+    if side < 0:
+        flat_t = "模型沒有看到向上的優勢。若想進場，常見的做法是等價格與籌碼出現轉向訊號，或只用小部位分批，而不是在偏空的日子一次買進。"
+        hold_t = "可以先檢視部位大小、成本與停損停利條件。如果部位已超出你能承受的波動，偏空日是檢討是否降低曝險的時點之一；但是否賣出取決於你的持有期間與風險承受度，不該只看這一天的預測。"
+    elif side > 0:
+        flat_t = "訊號偏多但可信度有限。若想進場，常見的做法是分批、先決定停損位置與部位上限，不追價、不一次重壓。"
+        hold_t = "可以持續持有觀察，並預先決定出場條件（例如跌破某個價位或基本面轉變），不要因為單日偏多就加碼到超出原本的風險上限。"
+    else:
+        flat_t = "模型沒有明確優勢，通常不是追價或重壓的時點，觀望是常見選擇。"
+        hold_t = "維持原部位並確認自己的停損停利條件即可，沒有足夠理由因為這一天的預測而大幅調整。"
+    inval = ["開盤後走勢與預測相反，且成交量明顯放大", "美股費半或台指期夜盤方向與預測相反", "法說會、財測、客戶訂單、出口管制等重大消息出現", "大盤出現單日異常波動或連續漲跌停"]
+    return {"lab": lab, "net": net, "stance": stance, "level": level, "reasons": reasons, "flat": flat_t, "hold": hold_t, "inval": inval}
+
+
+_ADV_NOTE = "本節由程式依固定規則自動整理，是資訊彙整，不是投資建議；作者與 Claude 都不是投資顧問。個股次日方向的長期命中率通常只比猜測略高，請依自己的資金、持有期間與風險承受度自行判斷。"
+
+
+def advice_card(a):
+    li = "".join(f"<li>{_e(x)}</li>" for x in a["reasons"])
+    iv = "".join(f"<li>{_e(x)}</li>" for x in a["inval"])
+    return (f'<div class="card adv"><h2>今日操作參考：買進／賣出情境說明</h2><div class="verdict">{_e(a["stance"])}</div>'
+            f'<div class="sub">模型判斷「{_e(a["lab"])}」｜訊號可靠度「{_e(a["level"])}」</div><h3>完整理由</h3><ol>{li}</ol>'
+            f'<div class="cols"><div><h3>目前空手</h3><p>{_e(a["flat"])}</p></div><div><h3>已經持有</h3><p>{_e(a["hold"])}</p></div></div>'
+            f'<h3>出現這些情況，這個判斷就可能失效</h3><ul>{iv}</ul><p class="note">{_e(_ADV_NOTE)}</p></div>')
+
+
+def advice_lines(a):
+    return (["", "## 今日操作參考：買進／賣出情境說明", f"- **{a['stance']}**（模型判斷「{a['lab']}」，訊號可靠度「{a['level']}」）", "- 完整理由："]
+            + [f"  {i}. {x}" for i, x in enumerate(a["reasons"], 1)]
+            + [f"- 目前空手：{a['flat']}", f"- 已經持有：{a['hold']}", "- 出現這些情況，這個判斷就可能失效：" + "；".join(a["inval"]), f"- 註：{_ADV_NOTE}"])
 
 
 # ----------------------------- 自上次執行以來的變化 -----------------------------
@@ -882,31 +960,52 @@ def update_predictions(c, asof, p, write=True):
 # ----------------------------- 網頁儀表板 -----------------------------
 import html as _html
 
+FONTS = ('<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>'
+         '<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&family=Noto+Sans+TC:wght@400;500;700&family=Noto+Serif+TC:wght@700&display=swap">')
 CSS = """
-:root{--bg:#f4f6f9;--card:#fff;--ink:#1c2024;--mute:#6b7280;--line:#e5e7eb;--up:#e5484d;--down:#2f9e5b;--flat:#9aa3af}
-@media(prefers-color-scheme:dark){:root{--bg:#0f1115;--card:#171a21;--ink:#e8eaed;--mute:#9aa3af;--line:#262b36;--up:#ff6b6f;--down:#4cc38a;--flat:#6b7280}}
-*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.6 -apple-system,"Segoe UI","Noto Sans TC","PingFang TC","Microsoft JhengHei",sans-serif}
-.wrap{max-width:960px;margin:0 auto;padding:18px 14px 50px}.sub{color:var(--mute);font-size:13px}
-h1{font-size:21px;margin:0}h2{font-size:16px;margin:0 0 12px}
-.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:18px;margin-bottom:14px}
-.top{display:flex;flex-wrap:wrap;justify-content:space-between;gap:8px;align-items:flex-end;margin-bottom:14px}
-.grid{display:grid;gap:14px;grid-template-columns:repeat(auto-fit,minmax(280px,1fr))}
-.big{font-size:34px;font-weight:700;line-height:1.2}.up{color:var(--up)}.down{color:var(--down)}.flat{color:var(--flat)}
-.row{display:flex;align-items:center;gap:10px;margin:8px 0}.row b{width:44px;font-weight:600}.row i{width:48px;text-align:right;font-style:normal}
-.bar{flex:1;height:12px;background:var(--line);border-radius:6px;overflow:hidden}.bar span{display:block;height:100%}
-.gauge{position:relative;height:10px;border-radius:5px;margin:14px 6px 6px;background:linear-gradient(90deg,var(--down),var(--line),var(--up))}
-.gauge u{position:absolute;top:-5px;width:6px;height:20px;border-radius:3px;background:var(--ink);transform:translateX(-3px)}
-.chip{display:inline-block;padding:2px 9px;border-radius:99px;font-size:12px;margin:2px 4px 2px 0;font-weight:600}
-.stats{display:grid;gap:10px;grid-template-columns:repeat(auto-fit,minmax(150px,1fr))}
-.stat{border:1px solid var(--line);border-radius:10px;padding:10px 12px}.stat small{color:var(--mute);display:block}.stat b{font-size:22px}
+:root{--bg:#eef0f4;--card:#fff;--ink:#101a2c;--mute:#5b6678;--line:#dde2ea;--acc:#2f3f8f;--up:#cf3d3a;--down:#17895f;--flat:#8791a3;--wash:#f4f6fa}
+@media(prefers-color-scheme:dark){:root{--bg:#0b1120;--card:#121a2e;--ink:#e7ecf6;--mute:#8d9ab0;--line:#223049;--acc:#8ea2ff;--up:#ff6f69;--down:#3fd19c;--flat:#74819a;--wash:#0f1729}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.7 "Noto Sans TC","PingFang TC","Microsoft JhengHei",system-ui,sans-serif;-webkit-font-smoothing:antialiased}
+.wrap{max-width:1040px;margin:0 auto;padding:28px 18px 64px}
+a{color:var(--acc);text-decoration:none}a:hover{text-decoration:underline}
+a:focus-visible,summary:focus-visible{outline:2px solid var(--acc);outline-offset:2px;border-radius:4px}
+.sub{color:var(--mute);font-size:13px}
+h1{font:700 30px/1.25 "Noto Serif TC",serif;margin:0 0 6px}
+h2{font-size:15px;font-weight:700;margin:0 0 14px;padding-bottom:10px;border-bottom:1px solid var(--line)}
+h3{font-size:13px;font-weight:700;color:var(--mute);margin:18px 0 6px}
+.top{display:flex;flex-wrap:wrap;justify-content:space-between;gap:12px;align-items:flex-end;margin-bottom:22px;padding-bottom:18px;border-bottom:2px solid var(--ink)}
+.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:20px 22px;margin-bottom:16px}
+.grid{display:grid;gap:16px;grid-template-columns:repeat(auto-fit,minmax(300px,1fr))}
+.grid>.card{margin-bottom:0}
+.big{font:700 40px/1.15 Inter,"Noto Sans TC",sans-serif;font-variant-numeric:tabular-nums}
+.grid>.card:first-child .big{font:700 48px/1.15 "Noto Serif TC",serif;margin-bottom:2px}
+.up{color:var(--up)}.down{color:var(--down)}.flat{color:var(--flat)}
+.row{display:flex;align-items:center;gap:12px;margin:10px 0}.row b{width:44px;font-weight:700}.row i{width:48px;text-align:right;font:600 14px Inter,sans-serif;font-style:normal}
+.bar{flex:1;height:10px;background:var(--wash);border:1px solid var(--line);border-radius:99px;overflow:hidden}
+.bar span{display:block;height:100%;border-radius:99px;transform-origin:left;animation:grow .9s cubic-bezier(.2,.7,.2,1)}
+@keyframes grow{from{transform:scaleX(0)}to{transform:scaleX(1)}}
+@media(prefers-reduced-motion:reduce){.bar span{animation:none}}
+.gauge{position:relative;height:8px;border-radius:99px;margin:16px 6px 8px;background:linear-gradient(90deg,var(--down),var(--line),var(--up))}
+.gauge u{position:absolute;top:-6px;width:4px;height:20px;border-radius:2px;background:var(--ink);transform:translateX(-2px)}
+.chip{display:inline-block;padding:2px 10px;border-radius:6px;font-size:12.5px;margin:3px 5px 3px 0;font-weight:600}
+.stats{display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(150px,1fr))}
+.stat{border-left:2px solid var(--line);padding:2px 0 2px 12px}.stat small{color:var(--mute);display:block}.stat b{font:700 24px Inter,sans-serif}
 .tw{overflow-x:auto}table{width:100%;border-collapse:collapse;font-size:14px}
-th,td{padding:8px 10px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top}th{color:var(--mute);font-weight:500;font-size:12px}
-tr.g td{background:var(--bg);font-weight:600;font-size:13px}
-.s{display:inline-block;min-width:34px;text-align:center;border-radius:8px;padding:1px 6px;font-weight:700}
-.s2{background:rgba(229,72,77,.22);color:var(--up)}.s1{background:rgba(229,72,77,.10);color:var(--up)}.s0,.sn{background:var(--line);color:var(--mute)}
-.m1{background:rgba(47,158,91,.12);color:var(--down)}.m2{background:rgba(47,158,91,.25);color:var(--down)}
-.bd{font-size:11px;border:1px solid var(--line);border-radius:6px;padding:1px 6px;color:var(--mute);white-space:nowrap}
-.note{color:var(--mute);font-size:12.5px;line-height:1.7}.warn{background:rgba(250,176,5,.15);border-radius:10px;padding:8px 12px;margin-bottom:14px;font-size:13px}
+th,td{padding:10px 10px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top}th{color:var(--mute);font-weight:500;font-size:12.5px;white-space:nowrap}
+tr:hover td{background:var(--wash)}tr.g td{background:var(--wash);font-weight:700;font-size:13px;color:var(--acc)}
+.s{display:inline-block;min-width:36px;text-align:center;border-radius:6px;padding:1px 6px;font:700 13px Inter,sans-serif}
+.s2{background:rgba(207,61,58,.18);color:var(--up)}.s1{background:rgba(207,61,58,.09);color:var(--up)}.s0,.sn{background:var(--wash);color:var(--mute)}
+.m1{background:rgba(23,137,95,.11);color:var(--down)}.m2{background:rgba(23,137,95,.22);color:var(--down)}
+.bd{font-size:11px;border:1px solid var(--line);border-radius:4px;padding:1px 6px;color:var(--mute);white-space:nowrap}
+.note{color:var(--mute);font-size:12.5px;line-height:1.75}
+.warn{border-left:3px solid var(--acc);background:var(--wash);padding:10px 14px;margin-bottom:16px;font-size:13px;border-radius:0 8px 8px 0}
+details{margin-top:2px}summary{cursor:pointer}
+.adv{border-left:4px solid var(--acc);border-radius:4px 14px 14px 4px;padding:24px 28px;background:linear-gradient(180deg,var(--card),var(--wash))}
+.adv .verdict{font:700 26px/1.35 "Noto Serif TC",serif;margin:2px 0 4px}
+.adv ol,.adv ul{padding-left:20px;margin:6px 0}.adv li{margin:5px 0}
+.cols{display:grid;gap:18px;grid-template-columns:repeat(auto-fit,minmax(260px,1fr))}.cols p{margin:0}
+@media(max-width:560px){.wrap{padding:18px 12px 48px}h1{font-size:24px}.card{padding:16px}.grid>.card:first-child .big{font-size:40px}}
 """
 _LBL = {"up": "漲", "flat": "盤", "down": "跌"}
 
@@ -1004,6 +1103,7 @@ def render_html(asof, px, chg1, spark, p, top, conf, composite, F, bt, live, win
                  + (f'標準版（不含即時資料）：上漲 {ps_[2] * 100:.0f}% ／ 盤整 {ps_[1] * 100:.0f}% ／ 下跌 {ps_[0] * 100:.0f}%。' if ps_ is not None else "")
                  + '排程版預測不受影響；本次結果不列入實盤命中率追蹤。</div>')
     cmpcard = compare_card()
+    advcard = advice_card(build_advice(p, composite, bt, F))
     mtkcard = mtk_news_card()
     ncard = news_card()
     dcard = delta_card()
@@ -1032,13 +1132,13 @@ def render_html(asof, px, chg1, spark, p, top, conf, composite, F, bt, live, win
                  + f'<p class="note">基準傾向（模型截距，反映訓練期上漲日與下跌日的比例）：{MODEL_DRIVERS.get("base", 0):+.2f}；各因子貢獻加上基準傾向 ＝ ln(上漲/下跌) ＝ {MODEL_DRIVERS.get("total", 0):+.2f}。與規則分數無關，兩者可能不一致。</p></div>')
     banner = '<div class="warn">⚠ 這是範例資料，僅供預覽版面，並非真實預測。</div>' if sample else (live_warn if RUN["mode"] == "live" else "")
     return f"""<!doctype html><html lang="zh-Hant"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1"><title>聯發科 2454 每日預測</title><style>{CSS}</style></head><body><div class="wrap">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>聯發科 2454 每日預測</title>{FONTS}<style>{CSS}</style></head><body><div class="wrap">
 <div class="top"><div><h1>聯發科 2454 · 每日預測儀表板</h1><div class="sub">資料日 {asof:%Y-%m-%d} ｜ 更新 {_e(now)}（台北）｜ 紅漲綠跌 ｜ {_e(RUN["label"])} ｜ <a href="index.html">排程版</a> · <a href="live.html">即時版</a></div></div>
 <div style="text-align:right"><div class="big {'up' if chg1 >= 0 else 'down'}">{px:.1f}</div><div class="sub {'up' if chg1 >= 0 else 'down'}">{chg1 * 100:+.2f}%</div></div></div>{banner}
 <div class="grid"><div class="card"><h2>下一交易日預測</h2><div class="big {cl}">{lean}</div><div class="sub">上漲 − 下跌 ＝ {net_ * 100:+.0f} 個百分點｜信心：{conf}</div>{bars}</div>
 <div class="card"><h2>模型多空傾向</h2><div class="big {cl}">{net_ * 10:+.1f}</div><div class="gauge"><u style="left:{(net_ * 10 + 10) / 20 * 100:.0f}%"></u></div>
 <div class="sub" style="display:flex;justify-content:space-between"><span>−10 偏空</span><span>+10 偏多</span></div><div class="note" style="margin-top:8px">＝（上漲機率 − 下跌機率）×10，由預測模型直接算出。表格「規則分數」的均分為 {composite:+.1f}，是我訂的簡易規則，不是模型輸出，兩者不同很正常。</div><div style="margin-top:10px">{spark_svg}<div class="sub">近 60 日收盤</div></div></div></div>
-<div class="card"><h2>顯示分數最極端的因子（規則化評價，非模型）</h2><div class="sub">偏多</div>{chips(pos, "s1")}<div class="sub" style="margin-top:6px">偏空</div>{chips(neg, "m1")}</div>
+{advcard}<div class="card"><h2>顯示分數最極端的因子（規則化評價，非模型）</h2><div class="sub">偏多</div>{chips(pos, "s1")}<div class="sub" style="margin-top:6px">偏空</div>{chips(neg, "m1")}</div>
 {dcard}{mtkcard}{lcard}{scard}{mcard}{ncard}{gcard}{cmpcard}{stats}
 <div class="card"><h2>{len(F)} 項因子明細</h2><div class="tw"><table><tr><th>#</th><th>因子</th><th>最新值</th><th>規則分數</th><th>模型貢獻</th><th>來源</th></tr>{"".join(rows)}</table></div>
 <p class="note">分數為 −10（偏空）到 +10（偏多）的規則化評價，綜合分依來源加權（Google 類 1.5、新聞 0.5、其餘 1.0）；「新聞關鍵字」僅對標題做正負詞計數，無歷史可回測，不進模型。{_e(note)}</p></div>
@@ -1326,6 +1426,7 @@ def main():
               f"- 已驗證 {live_stats['n']} 天；三分類命中 {live_stats['acc']*100:.1f}%；方向命中 {da}(n={live_stats['n_dir']})"]
     if os.path.exists("data/predictions.csv"):
         L += ["", "- " + hit_summary()]
+    L += advice_lines(build_advice(p, composite, bt, F))
     L += mtk_news_lines()
     L += delta_lines()
     L += compare_lines()
