@@ -72,8 +72,24 @@ def pc(x):
     return "n/a" if x is None or pd.isna(x) else f"{x * 100:+.2f}%"
 
 
-def cls(r):
-    return "up" if r > FLAT_BAND else "down" if r < -FLAT_BAND else "flat"
+def cls(r, band=FLAT_BAND):
+    return "up" if r > band else "down" if r < -band else "flat"
+
+
+BAND_K = 0.25  # 盤整門檻＝近 20 日日波動的 0.25 倍，且不低於 ±0.5%(約讓盤整佔 16～20% 的交易日)
+
+
+def adaptive_band(c):
+    sd = c.pct_change().rolling(20, min_periods=10).std()
+    return (sd * BAND_K).clip(lower=FLAT_BAND).fillna(FLAT_BAND)
+
+
+def _row_band(row):
+    try:
+        b = float(row["band"])
+        return b if b > 0 else FLAT_BAND
+    except Exception:
+        return FLAT_BAND
 
 
 def clip_int(x):
@@ -495,20 +511,21 @@ MIN_COMPARE_DAYS = 10
 COMPARE = {}
 
 
-def update_live_log(c, asof, p_live, p_std, run_ts, write):
+def update_live_log(c, asof, p_live, p_std, run_ts, write, band=FLAT_BAND):
     """記錄即時版每次預測(同時存當下的標準版機率)；隔天自動填入實際漲跌。"""
-    cols = ["run_ts", "asof", "pl_down", "pl_flat", "pl_up", "ps_down", "ps_flat", "ps_up", "actual"]
+    cols = ["run_ts", "asof", "pl_down", "pl_flat", "pl_up", "ps_down", "ps_flat", "ps_up", "actual", "band"]
     df = (pd.read_csv(LIVE_LOG, dtype=object) if os.path.exists(LIVE_LOG)
           else pd.DataFrame(columns=cols))
+    df = df.reindex(columns=cols)
     nxt = c.pct_change().shift(-1)
     recent = set(c.index[-10:])
     for i, row in df.iterrows():
         if pd.isna(row["actual"]) or row["actual"] == "" or pd.Timestamp(row["asof"]) in recent:
             d = pd.Timestamp(row["asof"])
             if d in nxt.index and pd.notna(nxt[d]):
-                df.at[i, "actual"] = cls(nxt[d])
+                df.at[i, "actual"] = cls(nxt[d], _row_band(row))
     if write:
-        df.loc[len(df)] = [run_ts, asof, *[f"{x:.4f}" for x in p_live], *[f"{x:.4f}" for x in p_std], np.nan]
+        df.loc[len(df)] = [run_ts, asof, *[f"{x:.4f}" for x in p_live], *[f"{x:.4f}" for x in p_std], np.nan, f"{band:.5f}"]
     if len(df):
         df.to_csv(LIVE_LOG, index=False)
 
@@ -617,6 +634,41 @@ def wilson(k, n, z=1.96):
     return (c_ - a_) / d, (c_ + a_) / d
 
 
+US_WARN = ("⚠ 模型此時看不到隔夜美股：美股四大指數與費半的特徵都是 0，代表自台股上次收盤以來沒有新的美股交易日（台股已收盤、美股尚未開盤），"
+           "或美股資料缺漏。這份判斷可靠度明顯偏低；目前的實盤紀錄顯示，納入前一晚美股收盤的預測表現較好（樣本仍小）。建議在台灣時間約 05:30 到開盤前更新。")
+
+
+def strength_tag(net):
+    return ' <span class="bd">弱訊號・低信度，僅供參考</span>' if .08 <= abs(net) < .20 else ""
+
+
+def hit_groups(path="data/predictions.csv"):
+    """有明確方向的判斷，依機率差分成強(≥20 個百分點)、弱(8～20)兩組的命中次數。"""
+    ks = ms = kw = mw = 0
+    if os.path.exists(path):
+        for _, r in pd.read_csv(path, dtype=object).dropna(subset=["actual"]).iterrows():
+            _, gap = lean_label(np.array([float(r["p_down"]), float(r["p_flat"]), float(r["p_up"])]))
+            if r["actual"] == "flat" or abs(gap) < .08:
+                continue
+            ok_ = int((gap > 0) == (r["actual"] == "up"))
+            if abs(gap) >= .20:
+                ms += 1
+                ks += ok_
+            else:
+                mw += 1
+                kw += ok_
+    return ks, ms, kw, mw
+
+
+def group_text(g):
+    def f_(k, m):
+        if not m:
+            return "尚無資料"
+        lo, hi = wilson(k, m)
+        return f"{k}/{m} 次命中（{k / m:.0%}，95% 區間 {lo:.0%}–{hi:.0%}）"
+    return f"強訊號（機率差≥20 個百分點）{f_(g[0], g[1])}；弱訊號（8～20 個百分點）{f_(g[2], g[3])}。"
+
+
 def hit_summary(path="data/predictions.csv"):
     """實盤命中率摘要：只把『有明確方向』的判斷算進方向命中，並附 95% 信賴區間。"""
     if not os.path.exists(path):
@@ -639,7 +691,7 @@ def hit_summary(path="data/predictions.csv"):
                f"（{k / m:.0%}，95% 信賴區間 {lo:.0%}–{hi:.0%}；純猜約 50%）。")
     else:
         s_ += "目前沒有符合條件的明確方向判斷。"
-    return s_ + "樣本少時區間很寬，無法據此判斷模型好壞；紀錄也混有不同版本的模型。"
+    return s_ + group_text(hit_groups(path)) + "樣本少時區間很寬，無法據此判斷模型好壞；紀錄也混有不同版本的模型。"
 
 
 def cluster_news(items, thr=0.65):
@@ -787,6 +839,9 @@ def build_advice(p, composite, bt, F):
     side = 1 if net >= .08 else -1 if net <= -.08 else 0
     reasons, extreme, c_ = [], False, CTX.get("c")
     reasons.append(f"模型機率：上漲 {p[2]*100:.0f}%／盤整 {p[1]*100:.0f}%／下跌 {p[0]*100:.0f}%，上漲減下跌為 {net*100:+.0f} 個百分點，判斷為「{lab}」。")
+    us_stale = bool(CTX.get("us_stale"))
+    if us_stale:
+        reasons.insert(0, US_WARN)
     if MODEL_DRIVERS.get("up") is not None:
         up_ = "、".join(f"{n}（{v:+.2f}）" for n, v in MODEL_DRIVERS["up"][:3])
         dn_ = "、".join(f"{n}（{v:+.2f}）" for n, v in MODEL_DRIVERS["down"][:3])
@@ -809,11 +864,15 @@ def build_advice(p, composite, bt, F):
         rel.append(f"回測方向命中 {bt['dir_acc']*100:.0f}%（永遠猜漲 {bt['always_up']*100:.0f}%）")
     if m:
         rel.append(f"實盤有明確方向的判斷 {k}/{m} 次命中（{k/m:.0%}，95% 區間 {lo:.0%}–{hi:.0%}）")
-    level = "低" if (m < 30 or not lo > .5 or extreme) else "中"
+    level = "低" if (m < 30 or not lo > .5 or extreme or us_stale) else "中"
     reasons.append("可靠度：" + "；".join(rel) + f"。實盤區間尚未明確高於 50%，所以判斷的可信度為「{level}」" + ("，且目前行情波動異常，可信度再打折。" if extreme else "。"))
+    reasons.append("歷史分組：" + group_text(hit_groups()) + ("今天屬於弱訊號區間，歷史上這個區間的表現較差。" if .08 <= abs(net) < .20
+                   else "今天屬於強訊號區間。" if abs(net) >= .20 else "今天方向不明。"))
     reasons.append("模型看不到的事：新聞、法說會與財測、客戶訂單、出口管制都不在模型內；台股單日漲跌幅限制 ±10%，鎖漲停或跌停時量價資訊會失真。")
     stance = ("訊號偏向「買進」方，但強度與可靠度有限" if side > 0 else "訊號偏向「賣出」方，但強度與可靠度有限" if side < 0
               else "訊號不明，偏向「觀望」")
+    if .08 <= abs(net) < .20:
+        stance += "（弱訊號，歷史上此區間命中偏低）"
     if side < 0:
         flat_t = "模型沒有看到向上的優勢。若想進場，常見的做法是等價格與籌碼出現轉向訊號，或只用小部位分批，而不是在偏空的日子一次買進。"
         hold_t = "可以先檢視部位大小、成本與停損停利條件。如果部位已超出你能承受的波動，偏空日是檢討是否降低曝險的時點之一；但是否賣出取決於你的持有期間與風險承受度，不該只看這一天的預測。"
@@ -928,23 +987,24 @@ def delta_card():
 
 
 # ----------------------------- 實盤預測追蹤 -----------------------------
-def update_predictions(c, asof, p, write=True):
+def update_predictions(c, asof, p, write=True, band=FLAT_BAND):
     path = "data/predictions.csv"
-    cols = ["asof", "p_down", "p_flat", "p_up", "pred", "actual"]
+    cols = ["asof", "p_down", "p_flat", "p_up", "pred", "actual", "band"]
     df = (pd.read_csv(path, dtype=object) if os.path.exists(path)
           else pd.DataFrame(columns=cols))
+    df = df.reindex(columns=cols)
     nxt = c.pct_change().shift(-1)
     recent = set(c.index[-10:])
     for i, row in df.iterrows():
         if pd.isna(row["actual"]) or row["actual"] == "" or pd.Timestamp(row["asof"]) in recent:
             d = pd.Timestamp(row["asof"])
             if d in nxt.index and pd.notna(nxt[d]):
-                df.at[i, "actual"] = cls(nxt[d])
+                df.at[i, "actual"] = cls(nxt[d], _row_band(row))
     if write:
         df = df[df["asof"] != asof]
         names = ["down", "flat", "up"]
         df.loc[len(df)] = [asof, f"{p[0]:.4f}", f"{p[1]:.4f}", f"{p[2]:.4f}",
-                           names[int(np.argmax(p))], np.nan]
+                           names[int(np.argmax(p))], np.nan, f"{band:.5f}"]
         df.to_csv(path, index=False)
     done = df.dropna(subset=["actual"])
     if done.empty:
@@ -1103,6 +1163,7 @@ def render_html(asof, px, chg1, spark, p, top, conf, composite, F, bt, live, win
                  + (f'標準版（不含即時資料）：上漲 {ps_[2] * 100:.0f}% ／ 盤整 {ps_[1] * 100:.0f}% ／ 下跌 {ps_[0] * 100:.0f}%。' if ps_ is not None else "")
                  + '排程版預測不受影響；本次結果不列入實盤命中率追蹤。</div>')
     cmpcard = compare_card()
+    usbanner = f'<div class="warn">{_e(US_WARN)}</div>' if CTX.get("us_stale") else ""
     advcard = advice_card(build_advice(p, composite, bt, F))
     mtkcard = mtk_news_card()
     ncard = news_card()
@@ -1134,8 +1195,8 @@ def render_html(asof, px, chg1, spark, p, top, conf, composite, F, bt, live, win
     return f"""<!doctype html><html lang="zh-Hant"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>聯發科 2454 每日預測</title>{FONTS}<style>{CSS}</style></head><body><div class="wrap">
 <div class="top"><div><h1>聯發科 2454 · 每日預測儀表板</h1><div class="sub">資料日 {asof:%Y-%m-%d} ｜ 更新 {_e(now)}（台北）｜ 紅漲綠跌 ｜ {_e(RUN["label"])} ｜ <a href="index.html">排程版</a> · <a href="live.html">即時版</a></div></div>
-<div style="text-align:right"><div class="big {'up' if chg1 >= 0 else 'down'}">{px:.1f}</div><div class="sub {'up' if chg1 >= 0 else 'down'}">{chg1 * 100:+.2f}%</div></div></div>{banner}
-<div class="grid"><div class="card"><h2>下一交易日預測</h2><div class="big {cl}">{lean}</div><div class="sub">上漲 − 下跌 ＝ {net_ * 100:+.0f} 個百分點｜信心：{conf}</div>{bars}</div>
+<div style="text-align:right"><div class="big {'up' if chg1 >= 0 else 'down'}">{px:.1f}</div><div class="sub {'up' if chg1 >= 0 else 'down'}">{chg1 * 100:+.2f}%</div></div></div>{banner}{usbanner}
+<div class="grid"><div class="card"><h2>下一交易日預測</h2><div class="big {cl}">{lean}</div><div class="sub">上漲 − 下跌 ＝ {net_ * 100:+.0f} 個百分點｜信心：{conf}{strength_tag(net_)}</div><div class="sub">盤整＝次日報酬在 ±{CTX.get("band", FLAT_BAND) * 100:.2f}% 內（依近 20 日波動調整）</div>{bars}</div>
 <div class="card"><h2>模型多空傾向</h2><div class="big {cl}">{net_ * 10:+.1f}</div><div class="gauge"><u style="left:{(net_ * 10 + 10) / 20 * 100:.0f}%"></u></div>
 <div class="sub" style="display:flex;justify-content:space-between"><span>−10 偏空</span><span>+10 偏多</span></div><div class="note" style="margin-top:8px">＝（上漲機率 − 下跌機率）×10，由預測模型直接算出。表格「規則分數」的均分為 {composite:+.1f}，是我訂的簡易規則，不是模型輸出，兩者不同很正常。</div><div style="margin-top:10px">{spark_svg}<div class="sub">近 60 日收盤</div></div></div></div>
 {advcard}<div class="card"><h2>顯示分數最極端的因子（規則化評價，非模型）</h2><div class="sub">偏多</div>{chips(pos, "s1")}<div class="sub" style="margin-top:6px">偏空</div>{chips(neg, "m1")}</div>
@@ -1178,6 +1239,7 @@ def main():
     drop_partial_tw_bar((close, high, low, vol), dt.datetime.now(TZ_TW))
     f, c = build_features(close, high, low, vol)
     CTX["c"] = c
+    CTX["us_stale"] = all(abs(float(f[f"{k_}_ret"].iloc[-1])) < 1e-12 for k_ in ("sp500", "nasdaq", "dow", "sox"))
     asof = f.index[-1]
 
     # Google 盤後價：歷史無法回測，僅併入即時預測列(正規盤漲跌 × 盤後漲跌)
@@ -1245,7 +1307,11 @@ def main():
     feat_cols = base_cols + (inst_cols if use_inst else []) + (extra_cols if use_extra else [])
 
     data = f.dropna(subset=feat_cols + ["nxt"]).copy()
-    data["y"] = data["nxt"].map(cls).map({"down": 0, "flat": 1, "up": 2}).astype(int)
+    band_s = adaptive_band(c)
+    band_now = float(band_s.iloc[-1])
+    CTX["band"] = band_now
+    data["y"] = pd.Series([cls(r_, b_) for r_, b_ in zip(data["nxt"], band_s.reindex(data.index))],
+                          index=data.index).map({"down": 0, "flat": 1, "up": 2}).astype(int)
     window = min(TRAIN_WINDOW, int(len(data) * 0.6))
     bt = walk_forward(data, feat_cols, window) if len(data) > window + TEST_STEP else None
 
@@ -1261,6 +1327,8 @@ def main():
     names = ["下跌", "盤整", "上漲"]
     top = names[int(np.argmax(p))]
     conf = "低" if p.max() < 0.45 else "中" if p.max() < 0.60 else "高"
+    if CTX.get("us_stale"):
+        conf = "低"
     SCEN.update(price_scenarios(data, window, p, float(c.iloc[-1])))
     MODEL_DRIVERS.update(model_drivers(live, x_live, feat_cols))
     cb, used = MODEL_DRIVERS.get("contrib", {}), set()
@@ -1270,8 +1338,8 @@ def main():
             FACTOR_CONTRIB[nm_] = float(sum(cb[x] for x in fs_))
             used.update(fs_)
     FACTOR_CONTRIB["__other__"] = float(sum(v for k_, v in cb.items() if k_ not in used))
-    live_stats = update_predictions(c, asof.strftime("%Y-%m-%d"), p, write=not live_mode)
-    update_live_log(c, asof.strftime("%Y-%m-%d"), p, p_std, dt.datetime.now(TZ_TW).strftime("%Y-%m-%d %H:%M"), write=live_mode)
+    live_stats = update_predictions(c, asof.strftime("%Y-%m-%d"), p, write=not live_mode, band=band_now)
+    update_live_log(c, asof.strftime("%Y-%m-%d"), p, p_std, dt.datetime.now(TZ_TW).strftime("%Y-%m-%d %H:%M"), write=live_mode, band=band_now)
     COMPARE.update(compare_methods())
 
     # 新聞
@@ -1408,7 +1476,7 @@ def main():
     now = dt.datetime.now(TZ_TW).strftime("%Y-%m-%d %H:%M")
     L = [f"# 聯發科(2454) 每日日報", f"產生時間：{now} (台北)　資料日：{asof.date()}　收盤：{c.iloc[-1]:.1f}　模式：{RUN['label']}", ""]
     L += ["## 次一交易日預測",
-          f"- **上漲 {p[2]*100:.0f}% ／ 盤整 {p[1]*100:.0f}% ／ 下跌 {p[0]*100:.0f}%** → {lean_label(p)[0]}（上漲−下跌 {lean_label(p)[1]*100:+.0f} 個百分點），信心：{conf}",
+          f"- **上漲 {p[2]*100:.0f}% ／ 盤整 {p[1]*100:.0f}% ／ 下跌 {p[0]*100:.0f}%** → {lean_label(p)[0]}（上漲−下跌 {lean_label(p)[1]*100:+.0f} 個百分點），信心：{conf}{'；弱訊號，歷史上此區間命中偏低，僅供參考' if .08 <= abs(lean_label(p)[1]) < .20 else ''}；盤整門檻 ±{band_now*100:.2f}%",
           f"- 規則化因子加權均分(-10~+10；我訂的簡易規則，非模型輸出，與預測機率不同)：{composite:+.1f}",
           f"- 模型輸入：{len(feat_cols)} 個特徵" + ("(含法人籌碼)" if use_inst else f"(法人籌碼累積中：{len(cache)}/{MIN_INST_ROWS} 天)"),
           "", "## 樣本外回測(滾動式，不偷看未來)"]
@@ -1426,6 +1494,8 @@ def main():
               f"- 已驗證 {live_stats['n']} 天；三分類命中 {live_stats['acc']*100:.1f}%；方向命中 {da}(n={live_stats['n_dir']})"]
     if os.path.exists("data/predictions.csv"):
         L += ["", "- " + hit_summary()]
+    if CTX.get("us_stale"):
+        L += ["", "> " + US_WARN]
     L += advice_lines(build_advice(p, composite, bt, F))
     L += mtk_news_lines()
     L += delta_lines()
